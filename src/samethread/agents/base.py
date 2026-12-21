@@ -40,7 +40,8 @@ class Agent:
         return {}
 
     def read(self, s, cfg):
-        """Transcript elements of session `s`. May fill s['title'], s['cwd'], s['is_hop'], s['automation']."""
+        """Transcript elements of session `s`. May fill s['title'], s['cwd'], s['is_hop'], s['automation'],
+        and s['usage'] (see limits.py)."""
         return []
 
     def write(self, cp, cwd, msgs, title, ctx):

@@ -10,13 +10,14 @@ instead.
 State lives in ~/.hop: config.json, index.json, threads/<id>.json, hop.log.
 """
 import argparse
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 
-from . import __version__
+from . import __version__, mcp_server, search_db
 from .agents import AGENTS, NAMES, resolve, targets
 from .core import (HANDOFF_DIR, HOP_DIR, INDEX_PATH, LOCK_PATH, THREAD_DIR, ago, load_config, log, now_ms, read_json,
                    same_path, settings, write_json)
@@ -149,7 +150,8 @@ def cmd_resume(args):
         best = max(copies, key=lambda k: (th['copies'][k]['upto'], th['copies'][k]['owned']))
         cp = th['copies'][best]
         old_sid = best.split(':', 1)[1]
-        if cp.get('upto', 0) < len(th['elements']) and agent.can_copy and not getattr(args, 'handoff', False):
+        outdated = cp.get('upto', 0) < len(th['elements']) or cp.get('stale')
+        if outdated and agent.can_copy and not getattr(args, 'handoff', False):
             try:
                 cfg = load_config()
                 write_target = dict(cp, id=old_sid) if cp.get('owned') else None
@@ -262,10 +264,68 @@ def cmd_clean(args):
         except Exception as e:
             print(f'! {k}: {e}')
     shutil.rmtree(THREAD_DIR, ignore_errors=True)
-    for p in (INDEX_PATH, os.path.join(HANDOFF_DIR, 'pending.json')):
+    for p in (INDEX_PATH, os.path.join(HANDOFF_DIR, 'pending.json'),
+              search_db.SEARCH_DB_PATH, search_db.SEARCH_DB_PATH + '-wal', search_db.SEARCH_DB_PATH + '-shm'):
         if os.path.exists(p):
             os.remove(p)
     print(f'deleted {len(owned)} mirrors and reset hop state')
+
+
+def cmd_search(args):
+    query = ' '.join(args.query).strip()
+    if not query:
+        sys.exit('Usage: hop search <query>')
+    cwd = os.getcwd() if args.here else args.cwd
+    try:
+        hits = search_db.search(
+            query,
+            cwd=cwd,
+            agent=args.agent,
+            since=args.since,
+            include_tools=args.tools,
+            tools_only=args.tools_only,
+            limit=args.limit,
+        )
+    except KeyError:
+        sys.exit(f'Unknown agent "{args.agent}". Supported: {", ".join(AGENTS)}')
+    except ValueError as e:
+        sys.exit(str(e))
+    if args.json:
+        print(json.dumps(hits, ensure_ascii=False, indent=2))
+        return
+    if not hits:
+        print('No matching chats.')
+        return
+    for i, h in enumerate(hits, 1):
+        print(f'{i:>3}. {h["title"]}  ·  {h["updated_ago"]}  ·  {h["cwd"]}  [{h["tid"]}]')
+        if h.get('snippet'):
+            print(f'       ↳ {h["snippet"]}')
+
+
+def cmd_show(args):
+    th = search_db.read_thread(args.tid, last=args.last, include_tools=args.tools, max_chars=args.max_chars)
+    if th is None:
+        sys.exit('No matching chat. See: hop list or hop search')
+    if args.json:
+        print(json.dumps(th, ensure_ascii=False, indent=2))
+        return
+    print(f'{th["title"]}  ·  {th["updated_ago"]}  ·  {th["cwd"]}  [{th["tid"]}]')
+    if th['truncated']:
+        print(f'(showing {th["returned_elements"]} of {th["total_elements"]} elements)')
+    print()
+    for m in th['messages']:
+        label = m['role'] + (f' ({m["author"]})' if m.get('author') else '')
+        print(f'[{label}]')
+        print(m['text'])
+        print()
+
+
+def cmd_mcp(args):
+    if args.install or args.uninstall:
+        for name, msg in mcp_server.install_mcp(dry=args.dry_run, remove=args.uninstall):
+            print(f'  {name}: {msg}')
+        return
+    mcp_server.serve()
 
 
 def cmd_install(args, remove=False):
@@ -343,12 +403,41 @@ def main():
     p.add_argument('--yes', action='store_true')
     p.set_defaults(fn=cmd_clean)
 
+    p = sub.add_parser('search', help='search across all synced chats and tool calls (SQLite FTS5)')
+    p.add_argument('query', nargs='+', help='search words or phrase')
+    p.add_argument('--agent', help=f'filter by agent ({", ".join(AGENTS)})')
+    p.add_argument('--here', action='store_true', help='only search chats from the current folder')
+    p.add_argument('--cwd', help='only search chats from this folder')
+    p.add_argument('-a', '--all', action='store_true', help='search all folders (default)')
+    p.add_argument('--tools', action='store_true', help='include tool call invocations (excludes raw output dumps)')
+    p.add_argument('--tools-only', action='store_true', help='search only tool call invocations')
+    p.add_argument('--since', help='only include chats updated since (e.g. 7d, 24h, 2w, YYYY-MM-DD)')
+    p.add_argument('-n', '--limit', type=int, default=15)
+    p.add_argument('--json', action='store_true', help='output JSON')
+    p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser('show', help='read messages from a synced chat by thread id')
+    p.add_argument('tid', help='thread id, prefix, or title substring')
+    p.add_argument('--last', type=int, default=20, help='trailing messages to show (0 for all)')
+    p.add_argument('--tools', action='store_true', help='include tool calls and outputs')
+    p.add_argument('--max-chars', type=int, default=20000)
+    p.add_argument('--json', action='store_true', help='output JSON')
+    p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser('mcp', help='run a stdio MCP server for cross-agent chat search')
+    mcp_mode = p.add_mutually_exclusive_group()
+    mcp_mode.add_argument('--install', action='store_true', help='register pickup MCP server in installed agent configs')
+    mcp_mode.add_argument('--uninstall', action='store_true', help='remove pickup MCP server from installed agent configs')
+    p.add_argument('--dry-run', action='store_true', help='show config changes without writing')
+    p.set_defaults(fn=cmd_mcp)
+
     for name in ('tui', 'ui'):
         p = sub.add_parser(name, help='launch the OpenTUI interactive terminal session selector')
         p.set_defaults(fn=lambda a: main_resume_tui())
 
     args = ap.parse_args()
-    settings['quiet'] = getattr(args, 'quiet', False) or args.cmd == 'hook'
+    serving_mcp = args.cmd == 'mcp' and not args.install and not args.uninstall
+    settings['quiet'] = getattr(args, 'quiet', False) or args.cmd == 'hook' or serving_mcp or getattr(args, 'json', False)
     os.makedirs(os.path.dirname(INDEX_PATH), exist_ok=True)
     args.fn(args)
 

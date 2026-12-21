@@ -27,6 +27,14 @@ export interface AgentInfo {
   badgeBg: string;
   shortcut: string;
   description: string;
+  /** Epoch ms when this agent's usage limit lifts; set only while it is capped. */
+  limitedUntil?: number;
+}
+
+export interface UsageLimit {
+  hit: number;
+  resets: number;
+  ok: number;
 }
 
 export interface ThreadCopy {

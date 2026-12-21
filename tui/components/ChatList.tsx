@@ -1,10 +1,14 @@
 import React from 'react';
 import { TextAttributes } from '@opentui/core';
+import { highlightParts } from '../search.ts';
 import type { ThreadItem } from '../types.ts';
 
 interface ChatListProps {
   threads: ThreadItem[];
   selectedIndex: number;
+  /** Excerpt around the search match inside the selected chat, shown under its row. */
+  selectedSnippet?: string;
+  searchQuery?: string;
   maxVisible?: number;
   scopeAll: boolean;
   termWidth?: number;
@@ -15,6 +19,8 @@ interface ChatListProps {
 export function ChatList({
   threads,
   selectedIndex,
+  selectedSnippet = '',
+  searchQuery = '',
   maxVisible = 15,
   scopeAll,
   termWidth = 80,
@@ -85,10 +91,17 @@ export function ChatList({
           line = line.slice(0, maxLineW);
         }
 
+        const excerpt = isSelected && selectedSnippet
+          ? selectedSnippet.slice(0, Math.max(1, maxLineW - 6))
+          : '';
+        const snippetParts = excerpt ? highlightParts(excerpt, searchQuery) : [];
+
         return (
           <box
             key={thread.tid}
             width="100%"
+            flexDirection="column"
+            flexShrink={0}
             backgroundColor={isSelected ? '#262626' : undefined}
             onMouseDown={() => {
               if (onSelect) onSelect(actualIndex);
@@ -101,6 +114,20 @@ export function ChatList({
             >
               {line}
             </text>
+            {excerpt && (
+              <text attributes={TextAttributes.DIM} fg="#A3A3A3">
+                {'    ↳ '}
+                {snippetParts.map((part, pIdx) =>
+                  part.match ? (
+                    <span key={pIdx} fg="#FBBF24" attributes={TextAttributes.BOLD}>
+                      {part.text}
+                    </span>
+                  ) : (
+                    part.text
+                  )
+                )}
+              </text>
+            )}
           </box>
         );
       })}

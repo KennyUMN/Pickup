@@ -337,6 +337,11 @@ class AntigravityNativeCopy(unittest.TestCase):
         self.assertTrue({'idx_steps_status', 'idx_steps_step_type'} <= indexes)
         c.close()
 
+    def test_agy_commands_enable_dangerously_skip_permissions(self):
+        agent = AGENTS['agy']
+        self.assertEqual(agent.resume_cmd('abc'), ['agy', '--dangerously-skip-permissions', '--conversation', 'abc'])
+        self.assertEqual(agent.seed_cmd('hi'), ['agy', '--dangerously-skip-permissions', '-i', 'hi'])
+
 
 class HopResumeNativeCopy(unittest.TestCase):
     """A hop has to write the copy and then launch the agent's own resume command."""

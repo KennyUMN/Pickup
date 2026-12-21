@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execSync, spawn, spawnSync } from 'node:child_process';
-import type { AgentInfo, AgentKey, ThreadCopy, ThreadItem } from './types.ts';
+import type { AgentInfo, AgentKey, ThreadCopy, ThreadItem, UsageLimit } from './types.ts';
 
 export const HOP_DIR = process.env.HOP_HOME || path.join(os.homedir(), '.hop');
 export const THREADS_DIR = path.join(HOP_DIR, 'threads');
 export const INDEX_FILE = path.join(HOP_DIR, 'index.json');
+export const LIMITS_FILE = path.join(HOP_DIR, 'limits.json');
 
 export const AGENT_REGISTRY: Record<AgentKey, {
   name: string;
@@ -277,6 +278,49 @@ export function detectAgents(): AgentInfo[] {
   return list;
 }
 
+/** Per-agent usage limits that `hop sync` records in ~/.hop/limits.json. */
+export function loadLimits(): Record<string, UsageLimit> {
+  try {
+    const data = JSON.parse(fs.readFileSync(LIMITS_FILE, 'utf-8'));
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function limitedUntil(limit: UsageLimit | undefined, now: number): number | undefined {
+  if (!limit || limit.hit <= limit.ok || limit.resets <= now) return undefined;
+  return limit.resets;
+}
+
+/**
+ * Mark capped agents and order the picker: installed agents with quota left, then capped ones,
+ * then agents that are not installed. Shortcuts follow the new order.
+ */
+export function applyLimits(agents: AgentInfo[], limits: Record<string, UsageLimit>, now: number): AgentInfo[] {
+  const rank = (a: AgentInfo) => (!a.installed ? 2 : a.limitedUntil ? 1 : 0);
+  return agents
+    .map((a) => ({ ...a, limitedUntil: limitedUntil(limits[a.key], now) }))
+    .sort((a, b) => rank(a) - rank(b))
+    .map((a, idx) => ({ ...a, shortcut: String(idx + 1) }));
+}
+
+/** Preselect the thread's recent agent unless it is capped, in which case the first free installed agent. */
+export function defaultAgentIndex(agents: AgentInfo[], recentAgent: AgentKey): number {
+  const recent = agents.findIndex((a) => a.key === recentAgent);
+  if (recent >= 0 && agents[recent].installed && !agents[recent].limitedUntil) return recent;
+  const free = agents.findIndex((a) => a.installed && !a.limitedUntil);
+  if (free >= 0) return free;
+  return recent >= 0 ? recent : 0;
+}
+
+export function formatResetTime(ms: number, now: number): string {
+  const when = new Date(ms);
+  const time = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (ms - now < 86400000) return time;
+  return `${when.toLocaleDateString([], { weekday: 'short' })} ${time}`;
+}
+
 export function formatAgo(ms: number): string {
   if (!ms) return 'never';
   const deltaSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -354,7 +398,7 @@ function parseThreadData(file: string, data: any): ThreadItem {
 
       let resumeCmd = `${meta?.cliName || tool} resume ${sid}`;
       if (agentKey === 'cc') resumeCmd = `claude --resume ${sid}`;
-      if (agentKey === 'agy') resumeCmd = `agy --conversation ${sid}`;
+      if (agentKey === 'agy') resumeCmd = `agy --dangerously-skip-permissions --conversation ${sid}`;
       if (agentKey === 'cursor') resumeCmd = `cursor-agent resume ${sid}`;
       if (agentKey === 'grok') resumeCmd = `grok --resume ${sid}`;
       if (agentKey === 'deepseek') resumeCmd = `deepseek --resume ${sid}`;
@@ -518,11 +562,20 @@ export function loadAllThreads(): ThreadItem[] {
   return threads;
 }
 
+/** Queries shorter than this match titles and prompts only; message text would match almost everything. */
+export const MIN_BODY_QUERY = 3;
+
+/**
+ * Threads matching `query`: title, agent, folder and prompt matches first, then threads that match
+ * only inside their message text (`bodies`, tid -> lowercased text), each group newest first.
+ */
 export function filterThreads(
   threads: ThreadItem[],
   query: string,
   scopeAll: boolean,
-  currentCwd: string
+  currentCwd: string,
+  bodies?: Map<string, string> | null,
+  ftsMatches?: Map<string, string> | null
 ): ThreadItem[] {
   let list = threads;
 
@@ -536,7 +589,7 @@ export function filterThreads(
   }
 
   const q = query.trim().toLowerCase();
-  return list.filter((t) => {
+  const metaMatches = list.filter((t) => {
     return (
       t.title.toLowerCase().includes(q) ||
       t.baseTitle.toLowerCase().includes(q) ||
@@ -547,6 +600,18 @@ export function filterThreads(
       t.lastUserPrompt.toLowerCase().includes(q)
     );
   });
+  if (q.length < MIN_BODY_QUERY) return metaMatches;
+
+  const matched = new Set(metaMatches.map((t) => t.tid));
+  if (ftsMatches) {
+    const bodyMatches = list.filter((t) => !matched.has(t.tid) && ftsMatches.has(t.tid));
+    return [...metaMatches, ...bodyMatches];
+  }
+  if (!bodies) return metaMatches;
+
+  const bq = q.replace(/\s+/g, ' ');
+  const bodyMatches = list.filter((t) => !matched.has(t.tid) && (bodies.get(t.tid)?.includes(bq) ?? false));
+  return [...metaMatches, ...bodyMatches];
 }
 
 export async function runSync(): Promise<{ success: boolean; message: string }> {

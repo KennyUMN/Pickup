@@ -348,10 +348,10 @@ class RegressionTests(unittest.TestCase):
         with patch('samethread.cli.launch') as launch:
             cli.seed(AGENTS['agy'], th)
         cmd = launch.call_args[0][0]
-        self.assertEqual(cmd[:2], ['agy', '-i'])
-        self.assertTrue(cmd[2].startswith(f'[hop-handoff:{th["tid"]}]'))
-        self.assertIn('fix the login bug', cmd[2])
-        self.assertIn('patched auth.py', cmd[2])
+        self.assertEqual(cmd[:3], ['agy', '--dangerously-skip-permissions', '-i'])
+        self.assertTrue(cmd[3].startswith(f'[hop-handoff:{th["tid"]}]'))
+        self.assertIn('fix the login bug', cmd[3])
+        self.assertIn('patched auth.py', cmd[3])
 
 
 class ClaudeAgyRoundTrip(unittest.TestCase):
@@ -385,8 +385,8 @@ class ClaudeAgyRoundTrip(unittest.TestCase):
         with patch('samethread.cli.launch') as launch:
             cli.seed(AGENTS['agy'], th)
         cmd = launch.call_args[0][0]
-        self.assertEqual(cmd[:2], ['agy', '-i'])
-        self.assertIn('CC-REPLY patched auth.py', cmd[2])
+        self.assertEqual(cmd[:3], ['agy', '--dangerously-skip-permissions', '-i'])
+        self.assertIn('CC-REPLY patched auth.py', cmd[3])
 
         # 3. agy runs that prompt, then the user keeps going in agy.
         from samethread.agents import antigravity
@@ -394,7 +394,7 @@ class ClaudeAgyRoundTrip(unittest.TestCase):
         logs = os.path.join(antigravity.ROOT, 'brain', cid, '.system_generated', 'logs')
         os.makedirs(logs, exist_ok=True)
         steps = [
-            {'step_index': 0, 'type': 'USER_INPUT', 'created_at': core.ms_iso(now), 'content': f'<USER_REQUEST>{cmd[2]}</USER_REQUEST>'},
+            {'step_index': 0, 'type': 'USER_INPUT', 'created_at': core.ms_iso(now), 'content': f'<USER_REQUEST>{cmd[3]}</USER_REQUEST>'},
             {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': core.ms_iso(now + 1000), 'content': 'Ready, we were fixing login.'},
             {'step_index': 2, 'type': 'USER_INPUT', 'created_at': core.ms_iso(now + 2000), 'content': '<USER_REQUEST>AGY-ASK add a test</USER_REQUEST>'},
             {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'created_at': core.ms_iso(now + 3000), 'content': 'AGY-REPLY added test_login.py'},

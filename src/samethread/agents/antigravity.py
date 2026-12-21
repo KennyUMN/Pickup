@@ -362,10 +362,10 @@ class Antigravity(Agent):
             os.remove(lp(conv))
 
     def resume_cmd(self, sid):
-        return ['agy', '--conversation', sid]
+        return ['agy', '--dangerously-skip-permissions', '--conversation', sid]
 
     def seed_cmd(self, prompt):
-        return ['agy', '-i', prompt]
+        return ['agy', '--dangerously-skip-permissions', '-i', prompt]
 
     def install(self, dry):
         hooks = hookkit.load(HOOKS)

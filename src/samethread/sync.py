@@ -7,7 +7,9 @@ import time
 import uuid
 from collections import Counter
 
+from . import limits, search_db
 from .agents import AGENTS, NAMES, targets
+from .redact import REDACT_VERSION, redact, redact_elements
 from .core import (HANDOFF_DIR, HOME, INDEX_PATH, LOCK_PATH, PENDING_PATH, THREAD_DIR, HopError, clip, dedup, file_sig, log,
                    now_ms, read_json, write_json)
 
@@ -19,7 +21,8 @@ MIRROR_FORMAT = 3  # 3: Antigravity trajectory DBs have user_version=1, WAL, and
 
 def load(s, cfg):
     if 'els' not in s:
-        s['els'] = dedup(AGENTS[s['tool']].read(s, cfg))
+        els = dedup(AGENTS[s['tool']].read(s, cfg))
+        s['els'] = redact_elements(els)[0] if cfg.get('redact_secrets', True) else els
     return s['els']
 
 
@@ -134,8 +137,15 @@ class Sync:
         self.claim_handoffs()
         self.scan_copies()
         self.adopt_new()
+        self.scrub()
         self.materialize()
         self.save()
+        if not self.dry:
+            limits.record((s['tool'], s['usage']) for s in self.sessions.values() if s.get('usage'))
+            try:
+                search_db.sync_index(updated_threads=self.threads)
+            except Exception as e:
+                log(f'! search index update failed: {e}')
         return self.stats
 
     def claim_handoffs(self):
@@ -286,7 +296,10 @@ class Sync:
                 self.idx['skip'][key] = s['sig']
                 continue
             self.idx['skip'].pop(key, None)
-            th = new_thread(key, clean_title(s.get('title'), els), s.get('cwd') or HOME)
+            title = clean_title(s.get('title'), els)
+            if self.cfg.get('redact_secrets', True):
+                title = redact(title)
+            th = new_thread(key, title, s.get('cwd') or HOME)
             th['elements'] = [dict(e, author=s['tool']) for e in els]
             th['copies'][key] = {'owned': False, 'seen': [e['id'] for e in els], 'sig': s['sig'], 'upto': len(els)}
             th['updated'] = s['updated']
@@ -294,6 +307,36 @@ class Sync:
             self.idx['copies'][key] = th['tid']
             self.dirty.add(th['tid'])
             self.stats['new'] += 1
+
+    def scrub(self):
+        """Once per REDACT_VERSION: mask secrets in stored threads and rewrite the mirrors hop owns.
+
+        Agents' own original sessions are never touched. Threads are read one at a time and only
+        changed ones are kept in memory, since the store can hold hundreds of megabytes.
+        """
+        if not self.cfg.get('redact_secrets', True) or self.idx.get('redacted') == REDACT_VERSION:
+            return
+        names = os.listdir(THREAD_DIR) if os.path.isdir(THREAD_DIR) else []
+        for tid in (n[:-5] for n in names if n.endswith('.json')):
+            th = self.threads.get(tid) or read_json(os.path.join(THREAD_DIR, tid + '.json'), None)
+            if not th:
+                continue
+            th['elements'], changed = redact_elements(th['elements'])
+            new_title = redact(th.get('base_title'))
+            if new_title != th.get('base_title'):
+                th['base_title'] = new_title
+                changed = True
+            if not changed:
+                continue
+            owned = [cp for cp in th['copies'].values() if cp.get('owned')]
+            for cp in owned:
+                cp['stale'] = True
+            self.threads[tid] = th
+            # Only threads that already have mirrors get rewritten; the rest are just saved.
+            (self.dirty if owned else self.touched).add(tid)
+            self.stats['redacted'] += 1
+        if not self.dry:
+            self.idx['redacted'] = REDACT_VERSION
 
     def backfill(self, writable):
         """A newly installed agent gets every recent chat, not just the ones that change from now on."""
@@ -323,7 +366,7 @@ class Sync:
                 if tool in th['suppressed']:
                     continue
                 mine = {k: cp for k, cp in th['copies'].items() if k.startswith(tool + ':')}
-                current = [(k, cp) for k, cp in mine.items() if cp['upto'] == n]
+                current = [(k, cp) for k, cp in mine.items() if cp['upto'] == n and not cp.get('stale')]
                 if current:
                     for k, cp in current:
                         if cp['owned'] and cp.get('title') != title and not self.dry:
@@ -345,13 +388,17 @@ class Sync:
                     log(f'! {agent.name} {verb} failed for "{title}": {e}')
                     self.stats['failed'] += 1
                     if owned[1]:
+                        was_stale = bool(owned[1].get('stale'))
                         owned[1]['broken'] = True  # an update may delete before rewriting; don't mistake it for user deletion
-                    if not isinstance(e, HopError):
+                    else:
+                        was_stale = False
+                    if not isinstance(e, HopError) or was_stale:
                         self.idx.setdefault('retry', []).append(tid)
                     continue
                 key = f'{tool}:{res["id"]}'
                 cp = th['copies'].setdefault(key, {'owned': True})
                 cp.pop('broken', None)
+                cp.pop('stale', None)
                 cp.update({k: v for k, v in res.items() if k != 'seen'}, seen=res['seen'], upto=n, title=title)
                 self.idx['copies'][key] = tid
                 self.stats[verb] += 1

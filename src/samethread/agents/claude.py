@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 
-from .. import hookkit
+from .. import hookkit, limits
 from ..core import (HOME, HOP_MODEL, append_line, el, file_sig, fmt_call, fmt_result, iso_ms, lp, ms_iso, read_jsonl,
                     write_lines)
 from .base import Agent
@@ -41,6 +41,17 @@ def blocks_text(content):
             elif b.get('type') == 'image':
                 out.append('[image]')
     return '\n'.join(out)
+
+
+def track_usage(usage, r):
+    """Fold one assistant record into the session's limit state: a limit banner or a real reply."""
+    msg = r.get('message') or {}
+    ts = iso_ms(r.get('timestamp'))
+    if r.get('isApiErrorMessage'):
+        text = blocks_text(msg.get('content'))
+        return {**usage, 'hit': ts, 'resets': limits.reset_ms(text, ts)} if limits.is_limit(text) else usage
+    from_hop = msg.get('model') in (HOP_MODEL, SYNTHETIC_MODEL) or str(msg.get('id', '')).startswith(HOP_MSG_PREFIX)
+    return usage if from_hop else {**usage, 'ok': max(usage['ok'], ts)}
 
 
 class Claude(Agent):
@@ -93,9 +104,11 @@ class Claude(Agent):
             u = recs[u].get('parentUuid') or recs[u].get('logicalParentUuid')
         chain.reverse()
 
-        els = []
+        els, usage = [], {'hit': 0, 'resets': 0, 'ok': 0}
         for r in chain:
             t = r.get('type')
+            if t == 'assistant':
+                usage = track_usage(usage, r)
             if t not in ('user', 'assistant') or r.get('isMeta') or r.get('isApiErrorMessage'):
                 continue
             u, ts = r['uuid'], iso_ms(r.get('timestamp'))
@@ -134,6 +147,8 @@ class Claude(Agent):
 
         s.update(cwd=meta['cwd'] or HOME, version=meta['version'], title=meta['agent'] or meta['custom'] or meta['ai'],
                  automation=meta['entrypoint'] not in cfg['cc_entrypoints'])
+        if usage['hit'] or usage['ok']:
+            s['usage'] = usage
         return els
 
     def write(self, cp, cwd, msgs, title, ctx):

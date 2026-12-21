@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {
     'tool_output_chars': 1500,
     'tool_input_chars': 300,
     'oc_model': None,
+    'redact_secrets': True,
 }
 
 settings = {'quiet': False}

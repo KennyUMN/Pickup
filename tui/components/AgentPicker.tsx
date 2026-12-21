@@ -1,5 +1,6 @@
 import React from 'react';
 import { TextAttributes } from '@opentui/core';
+import { formatResetTime } from '../data.ts';
 import type { AgentInfo, AgentKey, ThreadItem } from '../types.ts';
 
 interface AgentPickerProps {
@@ -43,18 +44,24 @@ export function AgentPicker({
           // into the agent's own store first. Only agents that cannot be written get a handoff.
           const hasCopy = Boolean(thread.copies?.[agent.key]);
           const mode = hasCopy || agent.copyable ? 'native copy' : 'seeded handoff';
-          const installedStr = agent.installed ? 'installed' : 'not installed';
+          const installedStr = !agent.installed
+            ? 'not installed'
+            : agent.limitedUntil
+            ? `limited · resets ${formatResetTime(agent.limitedUntil, Date.now())}`
+            : 'installed';
           const recentTag = isRecent ? ' (recent agent)' : '';
 
           const prefix = isSelected ? '> ' : '  ';
           const num = `${agent.shortcut}.`.padEnd(4);
           const name = agent.name.padEnd(22);
           const modeStr = mode.padEnd(16);
-          const statusStr = installedStr.padEnd(16);
+          const statusStr = installedStr.padEnd(agent.limitedUntil ? 28 : 16);
           const line = `${prefix}${num}${name}${modeStr}${statusStr}${recentTag}`;
 
           const textColor = isSelected
             ? '#FFFFFF'
+            : agent.limitedUntil
+            ? '#FBBF24'
             : agent.installed
             ? '#E5E5E5'
             : '#525252';

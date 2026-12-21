@@ -3,7 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { useKeyboard, useTerminalDimensions } from '@opentui/react';
 import type { AgentInfo, AgentKey, ThreadItem, ViewMode } from './types.ts';
-import { detectAgents, filterThreads, loadAllThreads, runSync } from './data.ts';
+import {
+  applyLimits,
+  defaultAgentIndex,
+  detectAgents,
+  filterThreads,
+  loadAllThreads,
+  loadLimits,
+  MIN_BODY_QUERY,
+  runSync,
+} from './data.ts';
+import { loadBodies, querySearchDb, snippet } from './search.ts';
 import { Header } from './components/Header.tsx';
 import { ChatList } from './components/ChatList.tsx';
 import { AgentPicker } from './components/AgentPicker.tsx';
@@ -17,7 +27,15 @@ interface AppProps {
 
 export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProps) {
   const [allThreads, setAllThreads] = useState<ThreadItem[]>(() => loadAllThreads());
-  const agents = useMemo<AgentInfo[]>(() => detectAgents(), []);
+  const detectedAgents = useMemo<AgentInfo[]>(() => detectAgents(), []);
+  const [limits, setLimits] = useState(() => loadLimits());
+  // Limits from a sync that lands while the picker is open wait until it closes,
+  // so the highlighted row and 1-9 shortcuts never shift under the user.
+  const [shownLimits, setShownLimits] = useState(limits);
+  const agents = useMemo<AgentInfo[]>(
+    () => applyLimits(detectedAgents, shownLimits, Date.now()),
+    [detectedAgents, shownLimits]
+  );
 
   // Counts
   const inFolderCount = useMemo(() => {
@@ -41,6 +59,9 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
   const [searchQuery, setSearchQuery] = useState<string>(initialQuery);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [view, setView] = useState<ViewMode>('list');
+  useEffect(() => {
+    if (view === 'list') setShownLimits(limits);
+  }, [view, limits]);
   const [agentPickerIndex, setAgentPickerIndex] = useState<number>(0);
   const [pickerError, setPickerError] = useState<string>('');
   const [statusMessage, setStatusMessage] = useState<string>('');
@@ -51,15 +72,41 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
   const height = dimensions.height || 24;
   const width = dimensions.width || 80;
 
+  // Message text index: prefers SQLite FTS5 search.db, falls back to search_cache.json.
+  const [syncEpoch, setSyncEpoch] = useState<number>(0);
+  const [bodies, setBodies] = useState<Map<string, string> | null>(null);
+  const indexingRef = useRef<boolean>(false);
+  const wantBodies = searchQuery.trim().length >= MIN_BODY_QUERY;
+  const ftsMatches = useMemo(() => {
+    if (!wantBodies) return null;
+    return querySearchDb(searchQuery);
+  }, [wantBodies, searchQuery, syncEpoch]);
+  useEffect(() => {
+    if (!wantBodies || ftsMatches !== null || bodies || indexingRef.current) return;
+    indexingRef.current = true;
+    // Yield one frame so the typed character renders before the synchronous index load.
+    setTimeout(() => {
+      setBodies(loadBodies());
+      indexingRef.current = false;
+    }, 0);
+  }, [wantBodies, ftsMatches, bodies]);
+
   // Filtered list
   const filteredThreads = useMemo(() => {
-    return filterThreads(allThreads, searchQuery, scopeAll, currentCwd);
-  }, [allThreads, searchQuery, scopeAll, currentCwd]);
+    return filterThreads(allThreads, searchQuery, scopeAll, currentCwd, bodies, ftsMatches);
+  }, [allThreads, searchQuery, scopeAll, currentCwd, bodies, ftsMatches]);
 
   const selectedThread: ThreadItem | null =
     filteredThreads.length > 0 && selectedIndex >= 0
       ? filteredThreads[Math.max(0, Math.min(selectedIndex, filteredThreads.length - 1))]
       : null;
+
+  const selectedSnippet = useMemo(() => {
+    if (!wantBodies || !selectedThread) return '';
+    if (ftsMatches !== null) return ftsMatches.get(selectedThread.tid) ?? '';
+    if (!bodies) return '';
+    return snippet(bodies.get(selectedThread.tid) ?? '', searchQuery);
+  }, [wantBodies, ftsMatches, bodies, selectedThread, searchQuery]);
 
   // Background sync
   const handleSync = useCallback(async () => {
@@ -71,6 +118,9 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
       await runSync();
       const updated = loadAllThreads();
       setAllThreads(updated);
+      setLimits(loadLimits());
+      setBodies(null);
+      setSyncEpoch((n) => n + 1);
       setStatusMessage('Synced');
     } catch {
       setStatusMessage('Sync failed');
@@ -149,8 +199,7 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
 
       if (key.name === 'return') {
         if (selectedThread) {
-          const recentIdx = agents.findIndex((a) => a.key === selectedThread.recentAgent);
-          setAgentPickerIndex(recentIdx >= 0 ? recentIdx : 0);
+          setAgentPickerIndex(defaultAgentIndex(agents, selectedThread.recentAgent));
           setPickerError('');
           setView('agent-picker');
         }
@@ -225,7 +274,8 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
   });
 
   const folderName = currentCwd.split(/[\\/]/).filter(Boolean).pop() || currentCwd;
-  const maxVisibleChats = Math.max(5, height - 8);
+  // Rows left after the border (2), padding (2) and the header (up to 8 lines).
+  const maxVisibleChats = Math.max(5, height - 12);
 
   return (
     <box
@@ -254,13 +304,14 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
           <ChatList
             threads={filteredThreads}
             selectedIndex={selectedIndex}
-            maxVisible={maxVisibleChats}
+            selectedSnippet={selectedSnippet}
+            searchQuery={searchQuery}
+            maxVisible={wantBodies ? maxVisibleChats - 1 : maxVisibleChats}
             scopeAll={scopeAll}
             termWidth={width}
             onSelect={(idx) => setSelectedIndex(idx)}
             onChoose={(th) => {
-              const recentIdx = agents.findIndex((a) => a.key === th.recentAgent);
-              setAgentPickerIndex(recentIdx >= 0 ? recentIdx : 0);
+              setAgentPickerIndex(defaultAgentIndex(agents, th.recentAgent));
               setPickerError('');
               setView('agent-picker');
             }}
