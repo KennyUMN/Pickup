@@ -6,7 +6,7 @@ import re
 import shutil
 import uuid
 
-from .. import hookkit
+from .. import hookkit, limits
 from ..core import (HOME, HOP_ORIGIN, append_line, el, file_sig, fmt_call, fmt_result, iso_ms, lp, ms_iso, read_jsonl,
                     text_of, write_lines)
 from .base import Agent
@@ -53,11 +53,25 @@ class Codex(Agent):
 
     def read(self, s, cfg):
         els = []
+        usage = {'hit': 0, 'resets': 0, 'ok': 0}
         for i, d in enumerate(read_jsonl(s['path'])):
             t, p, ts = d.get('type'), d.get('payload') or {}, iso_ms(d.get('timestamp'))
             if t == 'session_meta':
                 s.update(cwd=p.get('cwd'), is_hop=p.get('originator') == HOP_ORIGIN, automation=p.get('source') == 'exec',
                          version=p.get('cli_version'))
+                continue
+            if t == 'event_msg':
+                et = p.get('type')
+                if et in ('error', 'turn_aborted'):
+                    err = p.get('message') or p.get('reason') or ''
+                    limits.observe_limit(usage, err, ts)
+                elif et == 'token_count' and isinstance(p.get('rate_limits'), dict):
+                    rl = p['rate_limits']
+                    for win in (rl.get('primary'), rl.get('secondary')):
+                        if isinstance(win, dict) and (win.get('used_percent') or 0) >= 100:
+                            ra = win.get('resets_at')
+                            resets = int(ra) * 1000 if isinstance(ra, (int, float)) and ra > 0 else ts + limits.DEFAULT_COOLDOWN_MS
+                            limits.observe_limit(usage, '', ts, resets=resets)
                 continue
             if t == 'compacted' and p.get('message'):
                 els.append(el(f'L{i}', 'user', p['message'], ts, 'summary'))
@@ -72,6 +86,8 @@ class Codex(Agent):
                 if p.get('role') == 'user' and not txt.startswith(INJECTED):
                     els.append(el(pid, 'user', txt, ts))
                 elif p.get('role') == 'assistant':
+                    if not s.get('is_hop') or p.get('id'):
+                        usage['ok'] = max(usage['ok'], ts)
                     els.append(el(pid, 'assistant', txt, ts))
             elif pt in ('function_call', 'custom_tool_call'):
                 els.append(el(pid, 'tool', fmt_call(p.get('name'), p.get('arguments') or p.get('input'), cfg), ts))
@@ -82,6 +98,8 @@ class Codex(Agent):
                 els.append(el(pid, 'tool', fmt_result(out, cfg), ts))
             elif pt == 'local_shell_call':
                 els.append(el(pid, 'tool', fmt_call('shell', {'command': (p.get('action') or {}).get('command')}, cfg), ts))
+        if usage['hit'] or usage['ok']:
+            s['usage'] = usage
         return els
 
     def defaults(self, ctx):
@@ -149,6 +167,25 @@ class Codex(Agent):
     def delete(self, cp):
         if os.path.exists(lp(cp['path'])):
             os.remove(lp(cp['path']))
+
+    models = ('gpt-5.4', 'gpt-5.3-codex', 'o3', 'o4-mini')
+    efforts = ('low', 'medium', 'high', 'xhigh')
+
+    def launch_flags(self, model=None, effort=None):
+        flags = []
+        if model:
+            flags += ['-m', model]
+        if effort:
+            flags += ['-c', f'model_reasoning_effort="{effort}"']
+        return flags
+
+    def with_options(self, cmd, *, model=None, effort=None):
+        flags = self.launch_flags(model=model, effort=effort)
+        if not flags or not cmd:
+            return cmd
+        if len(cmd) >= 2 and cmd[1] == 'resume':
+            return cmd[:2] + flags + cmd[2:]
+        return cmd[:1] + flags + cmd[1:]
 
     def resume_cmd(self, sid):
         return ['codex', 'resume', sid]

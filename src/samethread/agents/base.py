@@ -21,6 +21,8 @@ class Agent:
     binary = ''       # executable name, for detection and resume
     writable = False  # can hop write a native, resumable session?
     copyable = False  # can hop create a native session on demand, for a single hop?
+    models = ()       # curated model choices offered by `hop next`
+    efforts = ()      # supported reasoning/effort levels offered by `hop next`
 
     @property
     def can_copy(self):
@@ -66,7 +68,7 @@ class Agent:
         records, seen = [], []
         for i, m in enumerate(msgs):
             eid = f'm{i}'
-            records.append({'id': eid, 'role': m['role'], 'content': m['text'], 'timestamp': m['ts']})
+            records.append({'id': eid, 'role': m['role'], 'content': m['text'], 'timestamp': m['ts'], 'hop': True})
             seen.append(eid)
         first = msgs[0]['ts'] if msgs else 0
         last = max((m['ts'] for m in msgs), default=0)
@@ -95,6 +97,22 @@ class Agent:
         if self.binary:
             return [self.binary, prompt]
         return None
+
+    def launch_flags(self, model=None, effort=None):
+        """CLI flags for model and effort selection when launching this agent."""
+        flags = []
+        if model:
+            flags += ['--model', model]
+        if effort and self.efforts:
+            flags += ['--effort', effort]
+        return flags
+
+    def with_options(self, cmd, *, model=None, effort=None):
+        """Insert model/effort flags into a resume or seed command."""
+        flags = self.launch_flags(model=model, effort=effort)
+        if not flags or not cmd:
+            return cmd
+        return cmd[:1] + flags + cmd[1:]
 
     def install(self, dry):
         return None

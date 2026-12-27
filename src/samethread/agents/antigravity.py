@@ -13,7 +13,7 @@ import sqlite3
 import urllib.parse
 import uuid
 
-from .. import hookkit
+from .. import hookkit, limits
 from ..core import HOME, el, file_sig, fmt_call, fmt_result, iso_ms, lp, read_jsonl, remap, write_text
 from ..proto import decode, drop_field, encode, set_field, sub
 from .base import Agent
@@ -119,9 +119,15 @@ class Antigravity(Agent):
 
     def read(self, s, cfg):
         els = []
+        usage = {'hit': 0, 'resets': 0, 'ok': 0}
         for d in read_jsonl(s['path']):
             st, idx, ts = d.get('type'), d.get('step_index'), iso_ms(d.get('created_at'))
             content = d.get('content') or ''
+            err = d.get('error')
+            err_text = err if isinstance(err, str) else ''
+            if st in ('ERROR', 'SYSTEM_ERROR', 'API_ERROR'):
+                limits.observe_limit(usage, err_text or content, ts)
+                continue
             if st == 'USER_INPUT':
                 m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', content, re.S)
                 txt = m.group(1) if m else re.sub(r'<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>', '', content, flags=re.S)
@@ -131,6 +137,8 @@ class Antigravity(Agent):
                     els.append(el(idx, 'user', txt.strip(), ts))
             elif st == 'PLANNER_RESPONSE':
                 if content.strip():
+                    if not d.get('hop') and not content.strip().startswith('[hop]'):
+                        usage['ok'] = max(usage['ok'], ts)
                     els.append(el(f'{idx}#0', 'assistant', content.strip(), ts))
                 for i, tc in enumerate(d.get('tool_calls') or []):
                     els.append(el(f'{idx}#t{i}', 'tool', fmt_call(tc.get('name'), tc.get('args'), cfg), ts))
@@ -139,7 +147,9 @@ class Antigravity(Agent):
                 if txt:
                     els.append(el(idx, 'user', txt, ts, 'summary'))
             elif d.get('source') == 'MODEL':
-                els.append(el(idx, 'tool', fmt_result(HDR_RE.sub('', content).strip() or d.get('error'), cfg), ts))
+                els.append(el(idx, 'tool', fmt_result(HDR_RE.sub('', content).strip() or err, cfg), ts))
+        if usage['hit'] or usage['ok']:
+            s['usage'] = usage
         return els
 
     def write(self, cp, cwd, msgs, title, ctx):
@@ -157,7 +167,7 @@ class Antigravity(Agent):
                 seen.append(str(idx))
             else:
                 steps.append({'step_index': idx, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE',
-                              'status': 'DONE', 'created_at': stamp(m['ts']), 'content': m['text']})
+                              'status': 'DONE', 'created_at': stamp(m['ts']), 'content': m['text'], 'hop': True})
                 seen.append(f'{idx}#0')
         body = ''.join(json.dumps(s, ensure_ascii=False) + '\n' for s in steps)
         for name in ('transcript_full.jsonl', 'transcript.jsonl'):
@@ -360,6 +370,9 @@ class Antigravity(Agent):
         conv = os.path.join(ROOT, 'conversations', cid + '.db')
         if os.path.exists(lp(conv)):
             os.remove(lp(conv))
+
+    models = ('Gemini Neon', 'Gemini Carbon', 'Gemini Helium')
+    efforts = ('low', 'medium', 'high', 'xhigh', 'max')
 
     def resume_cmd(self, sid):
         return ['agy', '--dangerously-skip-permissions', '--conversation', sid]

@@ -216,6 +216,9 @@ class OpenCode(Agent):
     def delete(self, cp):
         run_quiet([binary(), 'session', 'delete', cp['id']] + self.pure)
 
+    def launch_flags(self, model=None, effort=None):
+        return ['-m', model] if model else []
+
     def resume_cmd(self, sid):
         return ['opencode', '-s', sid]
 

@@ -38,8 +38,13 @@ curl -fsSL https://raw.githubusercontent.com/KennyUMN/Pickup/main/install.sh | b
 
 Once installed, just write:
 ```bash
-resume
+resume                                          # interactive TUI picker across all agents
+hop next                                        # choose next harness, model, and effort
+hop next -y                                     # instant hop into the top uncapped harness
+hop next --agent claude -m opus -e high         # non-interactive hop with model & effort
 ```
+
+Set `"fallback_order": ["codex", "agy", "cc"]` in `~/.hop/config.json` to pin your preferred failover order in both `hop next` and the TUI `AgentPicker` (and optionally `"agent_models": {"cc": ["opus", "sonnet"]}` to customize model presets).
 
 ---
 
@@ -93,6 +98,7 @@ own resume command. `hop resume <agent> --handoff` still seeds a fresh conversat
 | `Enter` | Choose conversation & open Agent Picker |
 | `1`–`9` | Quick-launch agent immediately |
 | `Tab` | Toggle between Current Folder & All Projects |
+| `Ctrl+O` | Toggle Live Inspector pane (auto-opens on wide terminals) |
 | `s` or `Ctrl+S` | Trigger manual session sync |
 | `[Sync]` | Click with mouse to sync |
 | Type text | Live fuzzy / substring filter |

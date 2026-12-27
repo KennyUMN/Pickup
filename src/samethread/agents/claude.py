@@ -203,6 +203,9 @@ class Claude(Agent):
         if os.path.exists(lp(cp['path'])):
             os.remove(lp(cp['path']))
 
+    models = ('opus', 'sonnet', 'haiku')
+    efforts = ('low', 'medium', 'high', 'max')
+
     def resume_cmd(self, sid):
         return ['claude', '--resume', sid]
 

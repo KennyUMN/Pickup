@@ -10,6 +10,7 @@ instead.
 State lives in ~/.hop: config.json, index.json, threads/<id>.json, hop.log.
 """
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -17,7 +18,7 @@ import shutil
 import subprocess
 import sys
 
-from . import __version__, mcp_server, search_db
+from . import __version__, limits, mcp_server, search_db
 from .agents import AGENTS, NAMES, resolve, targets
 from .core import (HANDOFF_DIR, HOP_DIR, INDEX_PATH, LOCK_PATH, THREAD_DIR, ago, load_config, log, now_ms, read_json,
                    same_path, settings, write_json)
@@ -116,7 +117,7 @@ def format_seamless_prompt(th, cfg, path):
     )
 
 
-def seed(agent, th):
+def seed(agent, th, *, model=None, effort=None):
     """Continue a chat in an agent hop can't write into with full seamless context."""
     cfg = load_config()
     path = os.path.join(HANDOFF_DIR, th['tid'] + '.md')
@@ -133,25 +134,32 @@ def seed(agent, th):
     cmd = agent.seed_cmd(prompt)
     if not cmd:
         sys.exit(f'Agent {agent.name} does not support starting a session via command line.')
-    launch(cmd, th['cwd'])
+    launch(agent.with_options(cmd, model=model, effort=effort), th['cwd'])
 
 
-def cmd_resume(args):
-    try:
-        key = resolve(args.agent)
-    except KeyError:
-        sys.exit(f'Unknown agent "{args.agent}". Supported: {", ".join(AGENTS)}')
+def _validate_effort(agent, effort):
+    if effort is None:
+        return None
+    norm = str(effort).strip().lower()
+    if not norm or norm == 'default':
+        return None
+    if not agent.efforts:
+        sys.exit(f'{agent.name} does not support --effort.')
+    if norm not in agent.efforts:
+        sys.exit(f'Invalid effort "{effort}" for {agent.name}. Supported: {", ".join(agent.efforts)}')
+    return norm
+
+
+def resume_thread(key, th, *, handoff=False, model=None, effort=None):
     agent = AGENTS[key]
-    th = pick(scoped(args), args.query) or (pick(all_threads(), args.query) if args.query else None)
-    if not th:
-        sys.exit('No matching chat. See: hop list')
+    effort = _validate_effort(agent, effort)
     copies = [k for k in th['copies'] if k.startswith(key + ':') and not th['copies'][k].get('gone')]
     if copies:
         best = max(copies, key=lambda k: (th['copies'][k]['upto'], th['copies'][k]['owned']))
         cp = th['copies'][best]
         old_sid = best.split(':', 1)[1]
         outdated = cp.get('upto', 0) < len(th['elements']) or cp.get('stale')
-        if outdated and agent.can_copy and not getattr(args, 'handoff', False):
+        if outdated and agent.can_copy and not handoff:
             try:
                 cfg = load_config()
                 write_target = dict(cp, id=old_sid) if cp.get('owned') else None
@@ -163,7 +171,7 @@ def cmd_resume(args):
                     idx = read_json(INDEX_PATH, {})
                     idx.setdefault('copies', {})[f'{key}:{sid}'] = th['tid']
                     write_json(INDEX_PATH, idx)
-                    launch(agent.resume_cmd(sid), th['cwd'])
+                    launch(agent.with_options(agent.resume_cmd(sid), model=model, effort=effort), th['cwd'])
                     return
             except Exception as e:
                 log(f'! {agent.name} native copy update failed for "{th["base_title"]}": {e}')
@@ -172,9 +180,9 @@ def cmd_resume(args):
                 agent.migrate(dict(cp, id=old_sid))
             except Exception as e:
                 log(f'! {agent.name} mirror migration failed for "{th["base_title"]}": {e}')
-        launch(agent.resume_cmd(old_sid), th['cwd'])
+        launch(agent.with_options(agent.resume_cmd(old_sid), model=model, effort=effort), th['cwd'])
         return
-    if agent.can_copy and not getattr(args, 'handoff', False):
+    if agent.can_copy and not handoff:
         try:
             cfg = load_config()
             res = agent.write(None, th['cwd'], render(th, cfg), thread_title(th), {'cfg': cfg})
@@ -192,9 +200,175 @@ def cmd_resume(args):
                   file=sys.stderr)
             res = None
         if res:
-            launch(agent.resume_cmd(res['id']), th['cwd'])
+            launch(agent.with_options(agent.resume_cmd(res['id']), model=model, effort=effort), th['cwd'])
             return
-    seed(agent, th)
+    seed(agent, th, model=model, effort=effort)
+
+
+def cmd_resume(args):
+    try:
+        key = resolve(args.agent)
+    except KeyError:
+        sys.exit(f'Unknown agent "{args.agent}". Supported: {", ".join(AGENTS)}')
+    th = pick(scoped(args), args.query) or (pick(all_threads(), args.query) if args.query else None)
+    if not th:
+        sys.exit('No matching chat. See: hop list')
+    resume_thread(key, th, handoff=getattr(args, 'handoff', False),
+                  model=getattr(args, 'model', None), effort=getattr(args, 'effort', None))
+
+
+def _resolve_preferred(names):
+    out = []
+    for name in names or ():
+        try:
+            out.append(resolve(str(name)))
+        except KeyError:
+            pass
+    return out
+
+
+def _format_reset(ms):
+    when = dt.datetime.fromtimestamp(ms / 1000).astimezone()
+    now = dt.datetime.now().astimezone()
+    time_str = when.strftime('%H:%M')
+    if (when - now).total_seconds() < 86400:
+        return time_str
+    return when.strftime('%a %H:%M')
+
+
+def _prompt(label, input_fn=input):
+    try:
+        return input_fn(label).strip()
+    except (KeyboardInterrupt, EOFError):
+        print('', file=sys.stderr)
+        sys.exit(0)
+
+
+def choose_next_plan(th, ranked, cfg, *, agent_key=None, model=None, effort=None,
+                     interactive=True, input_fn=input):
+    """Select target harness, model, and effort for `hop next`."""
+    ranked_map = dict(ranked)
+    if agent_key:
+        target = agent_key
+        limited_until = ranked_map.get(target)
+    elif not interactive:
+        target, limited_until = ranked[0]
+    else:
+        raw_head = th.get('head') or ''
+        head = raw_head.split(':', 1)[0] or None
+        print(f'Hop "{th["base_title"]}" (from {NAMES.get(head, head or "unknown")}):')
+        for idx, (k, resets) in enumerate(ranked, 1):
+            ag = AGENTS[k]
+            mode = 'native copy' if (ag.can_copy or any(c.startswith(k + ':') for c in th.get('copies', {}))) else 'seeded handoff'
+            status = f'limited · resets {_format_reset(resets)}' if resets else 'ready'
+            print(f'  {idx}. {ag.name:<12} {mode:<15} {status}')
+        raw = _prompt('Harness [1]: ', input_fn)
+        if not raw:
+            target, limited_until = ranked[0]
+        elif raw.isdigit() and 1 <= int(raw) <= len(ranked):
+            target, limited_until = ranked[int(raw) - 1]
+        else:
+            try:
+                target = resolve(raw)
+                limited_until = ranked_map.get(target)
+            except KeyError:
+                sys.exit(f'Unknown agent "{raw}". Supported: {", ".join(AGENTS)}')
+
+    if target not in ranked_map:
+        entry = read_json(limits.LIMITS_PATH, {}).get(target)
+        if limits.is_limited(entry, now_ms()):
+            limited_until = entry['resets']
+
+    ag = AGENTS[target]
+    if model is None and interactive:
+        configured = (cfg.get('agent_models') or {}).get(target)
+        models = list(configured) if isinstance(configured, list) and configured else list(ag.models)
+        if models:
+            print(f'Model for {ag.name} (Enter for default, or type custom):')
+            print('  0. default')
+            for idx, m in enumerate(models, 1):
+                print(f'  {idx}. {m}')
+            raw = _prompt('Model [0]: ', input_fn)
+            if not raw or raw in ('0', 'default'):
+                model = None
+            elif raw.isdigit() and 1 <= int(raw) <= len(models):
+                model = models[int(raw) - 1]
+            else:
+                model = raw
+        else:
+            raw = _prompt(f'Model for {ag.name} [default]: ', input_fn)
+            model = None if not raw or raw == 'default' else raw
+
+    if effort is None and interactive and ag.efforts:
+        print(f'Effort for {ag.name} (Enter for default):')
+        print('  0. default')
+        for idx, lv in enumerate(ag.efforts, 1):
+            print(f'  {idx}. {lv}')
+        raw = _prompt('Effort [0]: ', input_fn)
+        if not raw or raw in ('0', 'default'):
+            effort = None
+        elif raw.isdigit() and 1 <= int(raw) <= len(ag.efforts):
+            effort = ag.efforts[int(raw) - 1]
+        else:
+            effort = _validate_effort(ag, raw)
+    else:
+        effort = _validate_effort(ag, effort)
+
+    return target, model, effort, limited_until is not None
+
+
+def cmd_next(args):
+    cfg = load_config()
+    if not args.no_sync and not args.dry_run:
+        prev_quiet = settings['quiet']
+        settings['quiet'] = True
+        try:
+            locked_sync(cfg, None, False)
+        finally:
+            settings['quiet'] = prev_quiet
+
+    th = pick(scoped(args), args.query) or (pick(all_threads(), args.query) if args.query else None)
+    if not th:
+        sys.exit('No matching chat. See: hop list')
+
+    installed = [k for k, a in AGENTS.items() if a.detect()]
+    raw_head = th.get('head') or ''
+    head = raw_head.split(':', 1)[0] or None
+    preferred = _resolve_preferred(cfg.get('fallback_order'))
+    ranked = limits.rank_agents(installed, exclude=head, preferred=preferred)
+
+    forced_agent = None
+    if getattr(args, 'agent', None):
+        try:
+            forced_agent = resolve(args.agent)
+        except KeyError:
+            sys.exit(f'Unknown agent "{args.agent}". Supported: {", ".join(AGENTS)}')
+
+    if not ranked and not forced_agent:
+        if head and head in installed:
+            sys.exit(f'No other installed agent to hop to (only {NAMES.get(head, head)} is installed).')
+        sys.exit('No installed agents found. See: hop agents')
+
+    interactive = not getattr(args, 'auto', False) and not args.dry_run and sys.stdin.isatty()
+    target, model, effort, is_capped = choose_next_plan(
+        th, ranked, cfg,
+        agent_key=forced_agent,
+        model=getattr(args, 'model', None),
+        effort=getattr(args, 'effort', None),
+        interactive=interactive,
+    )
+
+    from_name = NAMES.get(head, head or 'unknown')
+    to_name = NAMES.get(target, target)
+    opts = [x for x in (f'model={model}' if model else '', f'effort={effort}' if effort else '') if x]
+    opts_str = f' ({", ".join(opts)})' if opts else ''
+    note = ' [limited]' if is_capped else ''
+    if args.dry_run:
+        print(f'would hop "{thread_title(th)}" from {from_name} -> {to_name}{opts_str}{note}')
+        return
+
+    print(f'Hopping "{th["base_title"]}" -> {to_name}{opts_str}{note}', file=sys.stderr)
+    resume_thread(target, th, handoff=args.handoff, model=model, effort=effort)
 
 
 def cmd_agents(args):
@@ -386,6 +560,8 @@ def main():
             p.add_argument('agent', help=f'{", ".join(AGENTS)} (or the full name)')
             p.add_argument('--handoff', action='store_true',
                            help='skip the native copy and seed a new conversation instead')
+            p.add_argument('-m', '--model', help='model to launch the target agent with')
+            p.add_argument('-e', '--effort', help='reasoning/effort level for the target agent')
         if name == 'agy':
             p.set_defaults(agent='agy')
         if name != 'list':
@@ -393,6 +569,20 @@ def main():
         p.add_argument('-a', '--all', action='store_true', help='all folders, not just the current one')
         p.add_argument('-n', '--limit', type=int, default=30)
         p.set_defaults(fn=fn)
+
+    p = sub.add_parser('next', help='hop the latest chat into another harness (choose harness, model, and effort)')
+    p.add_argument('query', nargs='?', help='number from `hop list`, thread id, or part of the title')
+    p.add_argument('--agent', help=f'target harness ({", ".join(AGENTS)})')
+    p.add_argument('-m', '--model', help='model to launch with (skips model prompt)')
+    p.add_argument('-e', '--effort', help='reasoning/effort level (skips effort prompt)')
+    p.add_argument('-y', '--auto', action='store_true',
+                   help='skip prompts and immediately hop to the top uncapped harness')
+    p.add_argument('-a', '--all', action='store_true', help='all folders, not just the current one')
+    p.add_argument('--handoff', action='store_true',
+                   help='skip the native copy and seed a new conversation instead')
+    p.add_argument('--no-sync', action='store_true', help='skip syncing before hopping')
+    p.add_argument('--dry-run', action='store_true', help='show which chat and agent would be picked without launching')
+    p.set_defaults(fn=cmd_next)
 
     p = sub.add_parser('hook', help='called by agent hooks; starts a background sync')
     p.add_argument('--json', action='store_true', help='print {} for hook protocols that need JSON (agy)')

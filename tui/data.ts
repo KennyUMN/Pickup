@@ -8,6 +8,7 @@ export const HOP_DIR = process.env.HOP_HOME || path.join(os.homedir(), '.hop');
 export const THREADS_DIR = path.join(HOP_DIR, 'threads');
 export const INDEX_FILE = path.join(HOP_DIR, 'index.json');
 export const LIMITS_FILE = path.join(HOP_DIR, 'limits.json');
+export const CONFIG_FILE = path.join(HOP_DIR, 'config.json');
 
 export const AGENT_REGISTRY: Record<AgentKey, {
   name: string;
@@ -288,6 +289,50 @@ export function loadLimits(): Record<string, UsageLimit> {
   }
 }
 
+const AGENT_ALIASES: Record<string, AgentKey> = {
+  claude: 'cc',
+  'claude-code': 'cc',
+  'claude code': 'cc',
+  antigravity: 'agy',
+  'antigravity cli': 'agy',
+  opencode: 'oc',
+  'open-code': 'oc',
+  minimax: 'mmx',
+  'minimax code': 'mmx',
+  'cursor cli': 'cursor',
+  'cursor-agent': 'cursor',
+  'codex cli': 'codex',
+};
+
+export function parseAgentKey(name: string): AgentKey | undefined {
+  const norm = name.trim().toLowerCase();
+  if (norm in AGENT_REGISTRY) return norm as AgentKey;
+  if (norm in AGENT_ALIASES) return AGENT_ALIASES[norm];
+  for (const [key, meta] of Object.entries(AGENT_REGISTRY)) {
+    if (meta.name.toLowerCase() === norm || meta.shortName.toLowerCase() === norm || meta.cliName.toLowerCase() === norm) {
+      return key as AgentKey;
+    }
+  }
+  return undefined;
+}
+
+/** Optional preferred failover order from ~/.hop/config.json (`fallback_order`). */
+export function loadFallbackOrder(): AgentKey[] {
+  try {
+    const data = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+    if (!data || !Array.isArray(data.fallback_order)) return [];
+    const out: AgentKey[] = [];
+    for (const raw of data.fallback_order) {
+      if (typeof raw !== 'string') continue;
+      const key = parseAgentKey(raw);
+      if (key && !out.includes(key)) out.push(key);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function limitedUntil(limit: UsageLimit | undefined, now: number): number | undefined {
   if (!limit || limit.hit <= limit.ok || limit.resets <= now) return undefined;
   return limit.resets;
@@ -295,13 +340,23 @@ function limitedUntil(limit: UsageLimit | undefined, now: number): number | unde
 
 /**
  * Mark capped agents and order the picker: installed agents with quota left, then capped ones,
- * then agents that are not installed. Shortcuts follow the new order.
+ * then agents that are not installed. Within each tier, `fallbackOrder` pins preferred agents first.
+ * Shortcuts follow the new order.
  */
-export function applyLimits(agents: AgentInfo[], limits: Record<string, UsageLimit>, now: number): AgentInfo[] {
+export function applyLimits(
+  agents: AgentInfo[],
+  limits: Record<string, UsageLimit>,
+  now: number,
+  fallbackOrder: AgentKey[] = []
+): AgentInfo[] {
   const rank = (a: AgentInfo) => (!a.installed ? 2 : a.limitedUntil ? 1 : 0);
+  const prefIndex = (key: AgentKey) => {
+    const idx = fallbackOrder.indexOf(key);
+    return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
+  };
   return agents
     .map((a) => ({ ...a, limitedUntil: limitedUntil(limits[a.key], now) }))
-    .sort((a, b) => rank(a) - rank(b))
+    .sort((a, b) => rank(a) - rank(b) || prefIndex(a.key) - prefIndex(b.key))
     .map((a, idx) => ({ ...a, shortcut: String(idx + 1) }));
 }
 

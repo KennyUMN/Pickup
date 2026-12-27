@@ -35,6 +35,18 @@ describe('applyLimits', () => {
     expect(agents[0].shortcut).toBe('');
     expect(agents[0].limitedUntil).toBeUndefined();
   });
+
+  test('orders agents within each tier by fallbackOrder', () => {
+    const out = applyLimits(
+      agents,
+      { agy: { hit: NOW - 1000, resets: NOW + HOUR, ok: 0 } },
+      NOW,
+      ['agy', 'codex', 'cc']
+    );
+    // agy is capped so it still drops below free installed agents; free agents follow fallbackOrder
+    expect(out.map((a) => a.key)).toEqual(['codex', 'cc', 'agy', 'pi']);
+    expect(out.map((a) => a.shortcut)).toEqual(['1', '2', '3', '4']);
+  });
 });
 
 describe('defaultAgentIndex', () => {

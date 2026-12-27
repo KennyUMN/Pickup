@@ -33,6 +33,8 @@ DEFAULT_CONFIG = {
     'tool_input_chars': 300,
     'oc_model': None,
     'redact_secrets': True,
+    'fallback_order': [],
+    'agent_models': {},
 }
 
 settings = {'quiet': False}

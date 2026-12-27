@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import urllib.parse
 
+from .. import limits
 from ..core import HOME, el, file_sig, iso_ms, lp, read_jsonl, text_of
 from .base import Agent
 
@@ -97,24 +98,30 @@ class Cursor(Agent):
         if not path or not os.path.exists(path):
             return [el(s['id'], 'user', s.get('title') or 'Cursor session', s.get('updated', 0))]
         els = []
+        usage = {'hit': 0, 'resets': 0, 'ok': 0}
         try:
             if path.endswith('.jsonl'):
-                for d in read_jsonl(path):
-                    role = d.get('role') or ('user' if d.get('type') == 'user' else 'assistant')
-                    text = text_of(d.get('content') or d.get('text') or '')
-                    if text and text.strip():
-                        els.append(el(d.get('id') or str(len(els)), role, text.strip(), iso_ms(d.get('timestamp'))))
+                records = list(read_jsonl(path))
             else:
                 with open(path, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                msgs = data.get('messages') or data.get('history') or []
-                for d in msgs:
-                    role = d.get('role', 'user')
-                    text = text_of(d.get('content') or d.get('text') or '')
-                    if text and text.strip():
-                        els.append(el(d.get('id') or str(len(els)), role, text.strip(), iso_ms(d.get('timestamp'))))
+                records = data.get('messages') or data.get('history') or []
+            for d in records:
+                role = d.get('role') or ('user' if d.get('type') == 'user' else 'assistant')
+                ts = iso_ms(d.get('timestamp'))
+                text = text_of(d.get('content') or d.get('text') or '').strip()
+                err = d.get('error') if isinstance(d.get('error'), str) else ''
+                if d.get('isError') or err or role in ('error', 'system'):
+                    if limits.observe_limit(usage, err or text, ts):
+                        continue
+                if text:
+                    if role == 'assistant' and not d.get('hop') and not text.startswith('[hop]'):
+                        usage['ok'] = max(usage['ok'], ts)
+                    els.append(el(d.get('id') or str(len(els)), role, text, ts))
         except Exception:
             pass
+        if usage['hit'] or usage['ok']:
+            s['usage'] = usage
         return els or [el(s['id'], 'user', s.get('title') or 'Cursor session', s.get('updated', 0))]
 
     def write(self, cp, cwd, msgs, title, ctx):
@@ -125,6 +132,8 @@ class Cursor(Agent):
     def delete(self, cp):
         if cp.get('path') and os.path.exists(lp(cp['path'])):
             os.remove(lp(cp['path']))
+
+    models = ('auto', 'sonnet-4', 'opus-4', 'gpt-5')
 
     def resume_cmd(self, sid):
         b = self._bin()

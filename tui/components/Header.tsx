@@ -8,8 +8,10 @@ interface HeaderProps {
   globalCount: number;
   isSyncing: boolean;
   folderName: string;
+  showInspector?: boolean;
   onToggleScope?: () => void;
   onTriggerSync?: () => void;
+  onToggleInspector?: () => void;
 }
 
 export function Header({
@@ -19,8 +21,10 @@ export function Header({
   globalCount,
   isSyncing,
   folderName,
+  showInspector = false,
   onToggleScope,
   onTriggerSync,
+  onToggleInspector,
 }: HeaderProps) {
   return (
     <box flexDirection="column" marginBottom={1}>
@@ -43,10 +47,17 @@ export function Header({
               {scopeAll ? `[ Global (${globalCount}) ]` : `  Global (${globalCount})  `}
             </text>
           </box>
-          <box onMouseDown={() => onTriggerSync && onTriggerSync()}>
-            <text fg={isSyncing ? '#FFFFFF' : '#737373'}>
-              {isSyncing ? 'Syncing...' : 'Synced'}
-            </text>
+          <box flexDirection="row" gap={2}>
+            <box onMouseDown={() => onToggleInspector && onToggleInspector()}>
+              <text fg={showInspector ? '#FFFFFF' : '#737373'}>
+                {showInspector ? '[Inspector: On]' : '[Inspector (^O)]'}
+              </text>
+            </box>
+            <box onMouseDown={() => onTriggerSync && onTriggerSync()}>
+              <text fg={isSyncing ? '#FFFFFF' : '#737373'}>
+                {isSyncing ? 'Syncing...' : 'Synced'}
+              </text>
+            </box>
           </box>
         </box>
       </box>

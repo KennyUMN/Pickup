@@ -9,6 +9,7 @@ import {
   detectAgents,
   filterThreads,
   loadAllThreads,
+  loadFallbackOrder,
   loadLimits,
   MIN_BODY_QUERY,
   runSync,
@@ -17,6 +18,7 @@ import { loadBodies, querySearchDb, snippet } from './search.ts';
 import { Header } from './components/Header.tsx';
 import { ChatList } from './components/ChatList.tsx';
 import { AgentPicker } from './components/AgentPicker.tsx';
+import { Inspector } from './components/Inspector.tsx';
 
 interface AppProps {
   currentCwd: string;
@@ -28,13 +30,14 @@ interface AppProps {
 export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProps) {
   const [allThreads, setAllThreads] = useState<ThreadItem[]>(() => loadAllThreads());
   const detectedAgents = useMemo<AgentInfo[]>(() => detectAgents(), []);
+  const fallbackOrder = useMemo<AgentKey[]>(() => loadFallbackOrder(), []);
   const [limits, setLimits] = useState(() => loadLimits());
   // Limits from a sync that lands while the picker is open wait until it closes,
   // so the highlighted row and 1-9 shortcuts never shift under the user.
   const [shownLimits, setShownLimits] = useState(limits);
   const agents = useMemo<AgentInfo[]>(
-    () => applyLimits(detectedAgents, shownLimits, Date.now()),
-    [detectedAgents, shownLimits]
+    () => applyLimits(detectedAgents, shownLimits, Date.now(), fallbackOrder),
+    [detectedAgents, shownLimits, fallbackOrder]
   );
 
   // Counts
@@ -71,6 +74,10 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
   const dimensions = useTerminalDimensions();
   const height = dimensions.height || 24;
   const width = dimensions.width || 80;
+  const [inspectorOverride, setInspectorOverride] = useState<boolean | null>(null);
+  const showInspector = inspectorOverride ?? width >= 110;
+  const wideInspector = showInspector && width >= 110;
+  const inspectorWidth = wideInspector ? Math.min(48, Math.max(32, Math.floor((width - 4) * 0.36))) : width - 4;
 
   // Message text index: prefers SQLite FTS5 search.db, falls back to search_cache.json.
   const [syncEpoch, setSyncEpoch] = useState<number>(0);
@@ -218,6 +225,12 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
         return;
       }
 
+      // Toggle live inspector pane
+      if (key.ctrl && key.name === 'o') {
+        setInspectorOverride((prev) => !(prev ?? width >= 110));
+        return;
+      }
+
       // Printable characters
       if (key.sequence && key.sequence.length === 1 && !key.ctrl && !key.meta) {
         setSearchQuery((q) => q + key.sequence);
@@ -275,7 +288,9 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
 
   const folderName = currentCwd.split(/[\\/]/).filter(Boolean).pop() || currentCwd;
   // Rows left after the border (2), padding (2) and the header (up to 8 lines).
-  const maxVisibleChats = Math.max(5, height - 12);
+  const compactInspectorRows = showInspector && !wideInspector ? 9 : 0;
+  const maxVisibleChats = Math.max(4, height - 12 - compactInspectorRows);
+  const listWidth = wideInspector ? Math.max(50, width - inspectorWidth - 2) : width;
 
   return (
     <box
@@ -295,27 +310,38 @@ export function App({ currentCwd, initialQuery = '', onLaunch, onExit }: AppProp
             globalCount={globalCount}
             isSyncing={isSyncing}
             folderName={folderName}
+            showInspector={showInspector}
             onToggleScope={() => {
               setScopeAll((prev) => !prev);
               setSelectedIndex(0);
             }}
             onTriggerSync={handleSync}
+            onToggleInspector={() => setInspectorOverride((prev) => !(prev ?? width >= 110))}
           />
-          <ChatList
-            threads={filteredThreads}
-            selectedIndex={selectedIndex}
-            selectedSnippet={selectedSnippet}
-            searchQuery={searchQuery}
-            maxVisible={wantBodies ? maxVisibleChats - 1 : maxVisibleChats}
-            scopeAll={scopeAll}
-            termWidth={width}
-            onSelect={(idx) => setSelectedIndex(idx)}
-            onChoose={(th) => {
-              setAgentPickerIndex(defaultAgentIndex(agents, th.recentAgent));
-              setPickerError('');
-              setView('agent-picker');
-            }}
-          />
+          <box flexDirection={wideInspector ? 'row' : 'column'} flexGrow={1} width="100%">
+            <ChatList
+              threads={filteredThreads}
+              selectedIndex={selectedIndex}
+              selectedSnippet={selectedSnippet}
+              searchQuery={searchQuery}
+              maxVisible={wantBodies ? maxVisibleChats - 1 : maxVisibleChats}
+              scopeAll={scopeAll}
+              termWidth={listWidth}
+              onSelect={(idx) => setSelectedIndex(idx)}
+              onChoose={(th) => {
+                setAgentPickerIndex(defaultAgentIndex(agents, th.recentAgent));
+                setPickerError('');
+                setView('agent-picker');
+              }}
+            />
+            {showInspector && (
+              <Inspector
+                thread={selectedThread}
+                paneWidth={inspectorWidth}
+                compact={!wideInspector}
+              />
+            )}
+          </box>
         </>
       ) : (
         selectedThread && (
