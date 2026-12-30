@@ -245,7 +245,7 @@ class McpAndCliTests(unittest.TestCase):
 
         listed = mcp_server.handle_request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         names = [t['name'] for t in listed['result']['tools']]
-        self.assertEqual(names, ['search_threads', 'read_thread', 'list_recent_threads'])
+        self.assertEqual(names, ['search_threads', 'read_thread', 'list_recent_threads', 'file_history'])
 
         found = mcp_server.handle_request({
             'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',

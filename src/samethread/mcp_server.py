@@ -66,6 +66,25 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        'name': 'file_history',
+        'description': (
+            'List the past conversations, across all coding agents, that read or edited a file, with the user '
+            'prompt behind each. Use it to learn why a file looks the way it does before changing it.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'path': {'type': 'string', 'description': 'File path (absolute is most precise), or the end of one.'},
+                'cwd': {'type': 'string', 'description': 'Directory that a relative path starts from.'},
+                'edits_only': {'type': 'boolean', 'description': 'Only conversations that edited the file.', 'default': False},
+                'agent': {'type': 'string', 'description': 'Filter by agent key or name.'},
+                'since': {'type': 'string', 'description': 'Only include touches since (e.g. 7d, 24h, 2w, or YYYY-MM-DD).'},
+                'limit': {'type': 'integer', 'description': 'Maximum results (1-50, default 10).', 'default': 10, 'minimum': 1, 'maximum': 50},
+            },
+            'required': ['path'],
+        },
+    },
 ]
 
 
@@ -142,6 +161,22 @@ def _call_tool(
                 limit=_clamp_limit(arguments.get('limit'), 15),
             )
             return _tool_text({'count': len(items), 'results': items})
+
+        if name == 'file_history':
+            path = arguments.get('path')
+            if not isinstance(path, str) or not path.strip():
+                return _tool_text('Missing required string argument: path', is_error=True)
+            hits = search_db.trace_file(
+                path,
+                db_path=db_path,
+                thread_dir=thread_dir,
+                cwd=arguments.get('cwd') or None,
+                agent=arguments.get('agent') or None,
+                since=arguments.get('since') or None,
+                edits_only=bool(arguments.get('edits_only', False)),
+                limit=_clamp_limit(arguments.get('limit'), 10),
+            )
+            return _tool_text({'count': len(hits), 'results': hits})
 
         return _tool_text(f'Unknown tool: {name}', is_error=True)
     except KeyError as e:

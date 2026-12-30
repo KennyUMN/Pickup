@@ -8,6 +8,8 @@ import sys
 import time
 import zlib
 
+from .file_calls import PATCH_FILE_RE, PATCH_START
+
 HOME = os.path.expanduser('~')
 HOP_DIR = os.environ.get('HOP_HOME') or os.path.join(HOME, '.hop')
 THREAD_DIR = os.path.join(HOP_DIR, 'threads')
@@ -238,8 +240,17 @@ def text_of(parts):
     return '\n'.join(out)
 
 
-CALL_KEYS = ('command', 'CommandLine', 'cmd', 'file_path', 'filePath', 'AbsolutePath', 'TargetFile', 'path',
-             'SearchPath', 'pattern', 'Query', 'query', 'Url', 'url', 'description', 'prompt')
+CALL_KEYS = ('command', 'CommandLine', 'cmd', 'file_path', 'filePath', 'AbsolutePath', 'TargetFile', 'path', 'Path',
+             'patchText', 'SearchPath', 'pattern', 'Query', 'query', 'Url', 'url', 'description', 'prompt')
+
+
+def clip_input(val, n):
+    """`clip` for a tool's input, except that a patch keeps the name of every file it touches."""
+    if len(val) <= n or not val.startswith(PATCH_START):
+        return clip(val, n)
+    files = [m.group(0) for m in PATCH_FILE_RE.finditer(val)]
+    body = PATCH_FILE_RE.sub('', val[len(PATCH_START):]).strip()
+    return '\n'.join([PATCH_START, *files, clip(body, n)])
 
 
 def fmt_call(name, args, cfg):
@@ -264,7 +275,7 @@ def fmt_call(name, args, cfg):
             val = json.loads(val)
         except ValueError:
             pass
-    return f'▸ {name}: {clip(str(val).strip(), cfg["tool_input_chars"])}'
+    return f'▸ {name}: {clip_input(str(val).strip(), cfg["tool_input_chars"])}'
 
 
 def fmt_result(out, cfg):

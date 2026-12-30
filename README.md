@@ -117,12 +117,14 @@ hop search "pytest" --tools-only            # search only tool call invocations
 hop search "auth" --tools --agent claude    # include tool calls, filter by agent
 hop search "auth" --since 7d                # only chats updated in the last 7 days
 hop search "deploy" --here --json           # scope to current folder, JSON output
+hop trace src/app.py                        # which chats read or edited a file, and why
+hop trace src/app.py --edits --since 30d    # only chats that changed it recently
 hop show <tid> --last 20                    # read trailing messages from a thread
 hop mcp --install                           # register MCP server in installed agents
 hop mcp --uninstall                         # remove MCP server from installed agents
 ```
 
-Add Pickup as a local stdio MCP server (works in Claude Code, Codex, Antigravity, Cursor, and any MCP client) so agents can call `search_threads`, `read_thread`, and `list_recent_threads`:
+Add Pickup as a local stdio MCP server (works in Claude Code, Codex, Antigravity, Cursor, and any MCP client) so agents can call `search_threads`, `read_thread`, `list_recent_threads`, and `file_history`:
 
 ```json
 {

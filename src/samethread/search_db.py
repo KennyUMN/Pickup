@@ -4,13 +4,15 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sys
 from typing import Any
 
 from .agents import NAMES, resolve
 from .core import HOP_DIR, THREAD_DIR, ago, clip, iso_ms, now_ms, read_json, same_path
+from .file_calls import absolute, extract_files
 
 SEARCH_DB_PATH = os.path.join(HOP_DIR, 'search.db')
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5  # tui/search.ts must accept the same version
 
 _WORD_RE = re.compile(r'^[A-Za-z0-9_]+$')
 _WS_RE = re.compile(r'\s+')
@@ -35,6 +37,19 @@ CREATE TABLE threads (
     tool_text TEXT NOT NULL
 );
 CREATE INDEX idx_threads_updated ON threads(updated DESC);
+CREATE TABLE thread_files (
+    thread_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    reads INTEGER NOT NULL,
+    edits INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL,
+    edited_ts INTEGER NOT NULL,
+    prompt TEXT NOT NULL,
+    PRIMARY KEY (thread_id, path)
+) WITHOUT ROWID;
+CREATE TRIGGER thread_files_ad AFTER DELETE ON threads BEGIN
+    DELETE FROM thread_files WHERE thread_id = old.id;
+END;
 CREATE VIRTUAL TABLE threads_fts USING fts5(
     base_title,
     cwd,
@@ -245,11 +260,17 @@ def sync_index(
                     conn.execute('DELETE FROM threads WHERE tid = ?', (tid,))
                 if row_tid != tid:
                     conn.execute('DELETE FROM threads WHERE tid = ?', (row_tid,))
-                conn.execute(
+                cur = conn.execute(
                     'INSERT INTO threads '
                     '(tid, mtime_ns, base_title, title, cwd, updated, authors, turn_count, msg_text, tool_text) '
                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     row,
+                )
+                conn.executemany(
+                    'INSERT INTO thread_files (thread_id, path, reads, edits, last_ts, edited_ts, prompt) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    [(cur.lastrowid, f['path'], f['reads'], f['edits'], f['last_ts'], f['edited_ts'], f['prompt'])
+                     for f in extract_files(th)],
                 )
                 upserted += 1
 
@@ -577,6 +598,75 @@ def list_recent(
             if len(out) >= max_hits:
                 break
         return out
+    finally:
+        conn.close()
+
+
+def trace_file(
+    path: str,
+    *,
+    db_path: str | None = None,
+    thread_dir: str | None = None,
+    cwd: str | None = None,
+    agent: str | None = None,
+    since: str | int | None = None,
+    edits_only: bool = False,
+    limit: int = 15,
+    ensure_fresh: bool = True,
+) -> list[dict[str, Any]]:
+    """Threads whose tool calls read or edited `path`, latest touch first (with `edits_only`, latest edit).
+
+    A relative path is resolved against `cwd` (default: the current folder). When that names no
+    existing file and no thread touched it, any file whose path ends with `path` matches.
+    """
+    db_path = db_path or SEARCH_DB_PATH
+    thread_dir = thread_dir or THREAD_DIR
+    target = absolute(path, cwd or os.getcwd())
+    if not target:
+        raise ValueError(f'Not a file path: "{path}"')
+
+    touched = 'f.edited_ts' if edits_only else 'f.last_ts'
+    where, params = [], []
+    if agent:
+        where.append("',' || t.authors || ',' LIKE ?")
+        params.append(f'%,{resolve(agent)},%')
+    since_ms = parse_since(since)
+    if since_ms is not None:
+        where.append(f'{touched} >= ?')
+        params.append(since_ms)
+    if edits_only:
+        where.append('f.edits > 0')
+
+    if ensure_fresh:
+        sync_index(db_path=db_path, thread_dir=thread_dir)
+    if not os.path.exists(db_path):
+        return []
+
+    nocase = ' COLLATE NOCASE' if sys.platform in ('darwin', 'win32') else ''
+    conn = _connect(db_path)
+    try:
+        def matching(cond: str, values: list[Any]) -> list[sqlite3.Row]:
+            return conn.execute(
+                'SELECT t.tid, t.base_title, t.title, t.cwd, t.updated, t.authors, t.turn_count, '
+                f'f.path, f.reads, f.edits, {touched} AS touched, f.prompt '
+                'FROM thread_files f JOIN threads t ON t.id = f.thread_id '
+                f'WHERE {" AND ".join([cond, *where])} ORDER BY touched DESC LIMIT ?',
+                [*values, *params, max(1, int(limit))],
+            ).fetchall()
+
+        exact = f'f.path{nocase} IN (?, ?)'
+        names = [target, os.path.realpath(target)]
+        rows = matching(exact, names)
+        known = rows or os.path.exists(target) or conn.execute(
+            f'SELECT 1 FROM thread_files f WHERE {exact} LIMIT 1', names).fetchone()
+        if not known and not os.path.isabs(os.path.expanduser(path)):
+            suffix = os.sep + os.path.normpath(path.strip())
+            rows = matching(f'substr(f.path, -length(?)){nocase} = ?', [suffix, suffix])
+        return [
+            {**_format_hit(row, row['prompt']), 'path': row['path'], 'reads': row['reads'], 'edits': row['edits'],
+             'touched': row['touched'], 'touched_ago': ago(row['touched']) if row['touched'] else 'never'}
+            for row in rows
+        ]
     finally:
         conn.close()
 

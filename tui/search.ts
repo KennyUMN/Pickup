@@ -9,7 +9,7 @@ import { HOP_DIR, THREADS_DIR } from './data.ts';
  */
 export const SEARCH_DB_FILE = path.join(HOP_DIR, 'search.db');
 export const SEARCH_CACHE_FILE = path.join(HOP_DIR, 'search_cache.json');
-const SEARCH_DB_VERSION = 2;
+const SEARCH_DB_VERSION = 5;
 const SEARCH_CACHE_VERSION = 1;
 const SNIPPET_RADIUS = 40;
 const WORD_RE = /^[A-Za-z0-9_]+$/;

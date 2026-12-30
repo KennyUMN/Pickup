@@ -476,6 +476,34 @@ def cmd_search(args):
             print(f'       ↳ {h["snippet"]}')
 
 
+def _touches(hit):
+    parts = [f'{n} {word}{"" if n == 1 else "s"}' for n, word in ((hit['edits'], 'edit'), (hit['reads'], 'read')) if n]
+    return ', '.join(parts)
+
+
+def cmd_trace(args):
+    try:
+        hits = search_db.trace_file(args.file, agent=args.agent, since=args.since, edits_only=args.edits, limit=args.limit)
+    except KeyError:
+        sys.exit(f'Unknown agent "{args.agent}". Supported: {", ".join(AGENTS)}')
+    except ValueError as e:
+        sys.exit(str(e))
+    if args.json:
+        print(json.dumps(hits, ensure_ascii=False, indent=2))
+        return
+    if not hits:
+        print('No chats touched this file. Edits made through shell commands are not tracked.')
+        return
+    paths = {h['path'] for h in hits}
+    if len(paths) == 1:
+        print(f'{hits[0]["path"]}\n')
+    for i, h in enumerate(hits, 1):
+        where = f'  ·  {h["path"]}' if len(paths) > 1 else ''
+        print(f'{i:>3}. {h["title"]}  ·  {h["touched_ago"]}  ·  {_touches(h)}{where}  [{h["tid"]}]')
+        if h['snippet']:
+            print(f'       ↳ {h["snippet"]}')
+
+
 def cmd_show(args):
     th = search_db.read_thread(args.tid, last=args.last, include_tools=args.tools, max_chars=args.max_chars)
     if th is None:
@@ -605,6 +633,15 @@ def main():
     p.add_argument('-n', '--limit', type=int, default=15)
     p.add_argument('--json', action='store_true', help='output JSON')
     p.set_defaults(fn=cmd_search)
+
+    p = sub.add_parser('trace', help='list the chats that read or edited a file, with the prompt behind each')
+    p.add_argument('file', help='file path, or the end of one (e.g. src/app.py)')
+    p.add_argument('--edits', action='store_true', help='only chats that edited the file')
+    p.add_argument('--agent', help=f'filter by agent ({", ".join(AGENTS)})')
+    p.add_argument('--since', help='only include touches since (e.g. 7d, 24h, 2w, YYYY-MM-DD)')
+    p.add_argument('-n', '--limit', type=int, default=15)
+    p.add_argument('--json', action='store_true', help='output JSON')
+    p.set_defaults(fn=cmd_trace)
 
     p = sub.add_parser('show', help='read messages from a synced chat by thread id')
     p.add_argument('tid', help='thread id, prefix, or title substring')

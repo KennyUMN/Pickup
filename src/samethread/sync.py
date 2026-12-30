@@ -9,6 +9,7 @@ from collections import Counter
 
 from . import limits, search_db
 from .agents import AGENTS, NAMES, targets
+from .file_calls import lost_path, parse_call
 from .redact import REDACT_VERSION, redact, redact_elements
 from .core import (HANDOFF_DIR, HOME, INDEX_PATH, LOCK_PATH, PENDING_PATH, THREAD_DIR, HopError, clip, dedup, file_sig, log,
                    now_ms, read_json, write_json)
@@ -16,6 +17,7 @@ from .core import (HANDOFF_DIR, HOME, INDEX_PATH, LOCK_PATH, PENDING_PATH, THREA
 _names = '|'.join(re.escape(n) for n in NAMES.values())
 TAG_RE = re.compile(rf'\s*\((?:{_names})(?:\+(?:{_names}))*\)\s*$')
 HANDOFF_RE = re.compile(r'\[hop-handoff:([0-9a-f]+)\]')
+CLIPPED_TOOLS = ('agy', 'codex')  # agents whose file calls older versions stored without the path
 MIRROR_FORMAT = 3  # 3: Antigravity trajectory DBs have user_version=1, WAL, and step indexes
 
 
@@ -138,6 +140,7 @@ class Sync:
         self.scan_copies()
         self.adopt_new()
         self.scrub()
+        self.restore_call_paths()
         self.materialize()
         self.save()
         if not self.dry:
@@ -337,6 +340,48 @@ class Sync:
             self.stats['redacted'] += 1
         if not self.dry:
             self.idx['redacted'] = REDACT_VERSION
+
+    def restore_call_paths(self):
+        """Once: refill stored Antigravity and Codex file calls whose paths were clipped away, from the original sessions.
+
+        Mirrors keep the old text; only the thread store, and so the file history, changes.
+        """
+        if self.idx.get('call_paths') or not set(CLIPPED_TOOLS) <= self.listed:
+            return
+        complete = True
+        for tid in sorted({t for key, t in self.idx['copies'].items() if key.split(':')[0] in CLIPPED_TOOLS}):
+            th = self.threads.get(tid) or read_json(os.path.join(THREAD_DIR, tid + '.json'), None)
+            lost = {(e['author'], e['id'], e['ts']): i for i, e in enumerate(th['elements'] if th else [])
+                    if e.get('author') in CLIPPED_TOOLS and e['role'] == 'tool' and lost_path(e['text'])}
+            if not lost:
+                continue
+            restored = 0
+            for key, cp in th['copies'].items():
+                tool = key.split(':')[0]
+                if cp.get('owned') or tool not in CLIPPED_TOOLS or key not in self.sessions:
+                    continue
+                try:
+                    els = load(dict(self.sessions[key]), self.cfg)
+                except Exception as e:
+                    log(f'! could not read {key}: {e}')
+                    complete = False
+                    continue
+                for e in els:
+                    i = lost.get((tool, e['id'], e['ts']))
+                    if i is None or not parse_call(e['text'])[0]:
+                        continue
+                    old = th['elements'][i]
+                    if old['text'].split(':', 1)[0] == e['text'].split(':', 1)[0]:
+                        th['elements'][i] = {**old, 'text': e['text']}
+                        restored += 1
+            if restored:
+                self.threads[tid] = th
+                self.touched.add(tid)
+                self.stats['paths restored'] += restored
+                if not self.dry:  # on disk before the flag below can be
+                    write_json(os.path.join(THREAD_DIR, tid + '.json'), th)
+        if complete and not self.dry:
+            self.idx['call_paths'] = 1
 
     def backfill(self, writable):
         """A newly installed agent gets every recent chat, not just the ones that change from now on."""

@@ -153,7 +153,7 @@ function buildTestSearchDb(dbFile: string, rows: { tid: string; title: string; c
         INSERT INTO threads_fts(rowid, base_title, cwd, msg_text, tool_text)
         VALUES (new.id, new.base_title, new.cwd, new.msg_text, new.tool_text);
       END;
-      PRAGMA user_version = 2;
+      PRAGMA user_version = 5;
     `);
     const insT = db.query(
       'INSERT INTO threads (tid, mtime_ns, base_title, title, cwd, updated, authors, turn_count, msg_text, tool_text) VALUES (?, 0, ?, ?, ?, ?, ?, 1, ?, ?)'
@@ -178,7 +178,7 @@ describe('querySearchDb', () => {
     expect(fs.existsSync(legacy)).toBe(true);
   });
 
-  test('removes legacy search_cache.json after querying a valid v2 search.db', () => {
+  test('removes legacy search_cache.json after querying a valid search.db', () => {
     const dbFile = path.join(dir, 'search.db');
     const legacy = path.join(dir, 'search_cache.json');
     fs.writeFileSync(legacy, '{}');
